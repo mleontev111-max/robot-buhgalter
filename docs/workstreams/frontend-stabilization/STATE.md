@@ -151,6 +151,15 @@ payments that arrive outside any marketplace.
   same red, so the sources would have merged. Validated categorical palette,
   assigned per source in fixed order so filtering never repaints survivors.
 
+- **`docs/deployment/HOME_SERVER.md` updated** for this work: the sync server is
+  now also a proxy to Точка Банк (`enter.tochka.com` added to the outbound
+  hosts), the file-statement path is documented as the one that works for
+  Альфа and Озон Банк, bank tokens are required read-only, and acceptance now
+  includes loading a real statement file and seeing the revenue screen fill.
+  The machine-specific task for the owner's iMac (address, login) is
+  deliberately **not** in the repository: it is public, and operational facts
+  belong in the private `thechai_space`.
+
 ### Bank connectivity as it actually is (checked, not recalled)
 
 | Bank | Reality | What the robot does |
