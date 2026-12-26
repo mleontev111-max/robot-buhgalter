@@ -47,8 +47,8 @@
         "5c0eaca"
       ],
       "observed_head_at_rollout": "5c0eaca",
-      "blocker": "No technical blocker. Local tsc/lint/format/vitest (77/77), production build and an end-to-end statement import in the built app are green; npm run resume is PASS. GitHub CI has never run on this branch because no PR was ever opened. Two open items: the Точка Банк response mapping is written from documentation and not yet exercised against a live response, and the product-level question of how this client-only MVP converges with the PR #3 PostgreSQL backend is still undecided.",
-      "one_next_action": "Confirm the Точка Банк field mapping against one real response on a machine that can reach the bank (read-only JWT, «Загрузить счета», then one month of statement); it either works or throws with the real response keys. Separately, get an owner decision on whether this branch merges to main as-is — do not open a PR or merge before that."
+      "blocker": "Версия развёрнута на домашнем сервере и работает; новый серверный код подтверждён ответом /sync/api/bank/capabilities. Открыто: приёмка на реальных данных владельца, статус доверия к самоподписанному сертификату, соответствие полей в ответе Точка Банка (живого ответа никто не видел), и продуктовое решение о сходимости этой ветки с бэкендом из PR #3.",
+      "one_next_action": "Довести приёмку на домашнем сервере: подтвердить доверие к самоподписанному сертификату на клиентской машине, проверить индикатор сервера синхронизации в разделе «Подключения API», и на реальных данных владельца (ключ маркетплейса, файл банковской выписки) убедиться, что выручка считается. Ключи и токены не должны попадать ни на сервер, ни в логи, ни в чат. Отдельно и по-прежнему: получить решение владельца о слиянии этой ветки в main."
     }
   }
 }
