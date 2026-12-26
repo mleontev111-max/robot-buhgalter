@@ -97,9 +97,22 @@ export default function Connections({
           return { ...c, clientId, apiKey }
         }),
       )
+      // Банковские токены лежат в отдельном списке и шифруются тем же ключом.
+      // Если их не расшифровать здесь, после разблокировки банк молча
+      // перестал бы работать, а причина была бы не видна.
+      const decryptedBanks = await Promise.all(
+        (state.bankCredentials ?? []).map(async (c) => {
+          if (!c.secret) return c
+          const { apiKey, accountId } = await decryptSecret<{
+            apiKey: string
+            accountId: string
+          }>(c.secret, key)
+          return { ...c, apiKey, accountId: accountId || c.accountId }
+        }),
+      )
       setSessionCredentialsKey(key)
       setUnlocked(true)
-      setState((p) => ({ ...p, credentials: decrypted }))
+      setState((p) => ({ ...p, credentials: decrypted, bankCredentials: decryptedBanks }))
       setPassInput('')
     } catch {
       toast.error('Неверный пароль')

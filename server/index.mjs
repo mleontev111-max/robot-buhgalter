@@ -4,6 +4,7 @@
 import express from 'express'
 import cors from 'cors'
 import { SYNCERS, TESTERS } from './marketplaces.mjs'
+import { BANK_ACCOUNTS, BANK_SYNCERS, BANK_TESTERS } from './banks.mjs'
 
 const app = express()
 
@@ -83,6 +84,61 @@ app.post('/api/sync', async (req, res) => {
         ...capability,
       },
     })
+  } catch (e) {
+    res.status(400).json({ ok: false, error: String(e.message ?? e) })
+  }
+})
+
+/* ------------------------------- Банки -------------------------------- */
+
+const validateBank = (body) => {
+  const { bank, apiKey = '', accountId = '', dateFrom, dateTo } = body ?? {}
+  if (!BANK_SYNCERS[bank]) {
+    throw new Error(
+      `Банк ${bank} не подключается по API. Выгрузите выписку из интернет-банка ` +
+        'в формате «1С:Предприятие» и загрузите файл в приложении.',
+    )
+  }
+  if (!apiKey) throw new Error('Не передан токен банка')
+  return { bank, apiKey, accountId, dateFrom, dateTo }
+}
+
+app.get('/api/bank/capabilities', (_req, res) =>
+  res.json({ ok: true, apiBanks: Object.keys(BANK_SYNCERS) }),
+)
+
+/** Список счетов — чтобы пользователю не пришлось искать accountId руками. */
+app.post('/api/bank/accounts', async (req, res) => {
+  try {
+    const p = validateBank({ ...req.body, dateFrom: 'x', dateTo: 'x' })
+    const accounts = await BANK_ACCOUNTS[p.bank](p)
+    res.json({ ok: true, accounts })
+  } catch (e) {
+    res.status(400).json({ ok: false, error: String(e.message ?? e) })
+  }
+})
+
+app.post('/api/bank/test', async (req, res) => {
+  try {
+    const p = validateBank({ ...req.body, dateFrom: 'x', dateTo: 'x' })
+    const accounts = await BANK_TESTERS[p.bank](p)
+    res.json({ ok: true, accounts })
+  } catch (e) {
+    res.status(400).json({ ok: false, error: String(e.message ?? e) })
+  }
+})
+
+/**
+ * Отдаёт сырые проводки. Классификацию (выручка / выплата маркетплейса /
+ * перевод) делает браузер — там же, где она делается для файла выписки,
+ * чтобы правило было ровно одно и его можно было проверить тестами.
+ */
+app.post('/api/bank/sync', async (req, res) => {
+  try {
+    const p = validateBank(req.body)
+    if (!p.dateFrom || !p.dateTo) throw new Error('Укажите период dateFrom/dateTo')
+    const statement = await BANK_SYNCERS[p.bank](p)
+    res.json({ ok: true, ...statement, count: statement.rows.length })
   } catch (e) {
     res.status(400).json({ ok: false, error: String(e.message ?? e) })
   }

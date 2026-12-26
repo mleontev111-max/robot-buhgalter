@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { AppState, Store } from '@/types'
+import type { AppState, Operation, Store } from '@/types'
 import { makeDemoState } from '@/lib/demo'
 import { encryptSecret, getSessionCredentialsKey } from '@/lib/secretCrypto'
 
@@ -106,9 +106,14 @@ function normalizeState(data: AppState): AppState {
           operation.taxRegistrationId ?? store?.taxRegistrationId ?? `tax-${operation.storeId}`,
         channelId: operation.channelId ?? `ch-${operation.storeId}-manual`,
         sourceType: operation.sourceType ?? 'manual',
-      }
+        // Старые записи не знали про источники шире маркетплейса: для них
+        // источник — это и есть маркетплейс, а движение денег — выручка.
+        source: operation.source ?? operation.marketplace ?? 'other',
+        flow: operation.flow ?? 'revenue',
+      } satisfies Operation
     }),
     credentials: data.credentials ?? [],
+    bankCredentials: data.bankCredentials ?? [],
     taxPayments: data.taxPayments ?? [],
     ...migrated,
     accessGrants: data.accessGrants ?? [],
@@ -147,7 +152,19 @@ export async function buildPersistedState(state: AppState): Promise<AppState> {
       return { ...credential, clientId: '', apiKey: '', secret }
     }),
   )
-  return { ...state, credentials }
+  // Банковские токены шифруются тем же ключом. Для банка это важнее, чем для
+  // маркетплейса: токен выписки раскрывает все движения по счёту.
+  const bankCredentials = await Promise.all(
+    (state.bankCredentials ?? []).map(async (credential) => {
+      if (!credential.apiKey) return credential
+      const secret = await encryptSecret(
+        { apiKey: credential.apiKey, accountId: credential.accountId ?? '' },
+        key,
+      )
+      return { ...credential, apiKey: '', secret }
+    }),
+  )
+  return { ...state, credentials, bankCredentials }
 }
 
 // Сохранения выстраиваются в очередь: без этого при двух быстрых подряд
@@ -179,7 +196,15 @@ export function useAppState() {
   const resetToDemo = useCallback(() => setStateRaw(normalizeState(makeDemoState())), [])
   const clearAll = useCallback(
     () =>
-      setStateRaw(normalizeState({ stores: [], operations: [], credentials: [], taxPayments: [] })),
+      setStateRaw(
+        normalizeState({
+          stores: [],
+          operations: [],
+          credentials: [],
+          bankCredentials: [],
+          taxPayments: [],
+        }),
+      ),
     [],
   )
 

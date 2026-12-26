@@ -19,7 +19,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Plus, Trash2, Upload } from 'lucide-react'
 import type { AppState, Operation } from '@/types'
-import { MARKETPLACES, mpInfo } from '@/lib/marketplaces'
+import { REVENUE_SOURCES, sourceInfo } from '@/lib/revenueSources'
 import { fmtDate, fmtMoney } from '@/lib/tax'
 import ImportDialog from '@/components/ImportDialog'
 import OperationForm from '@/components/OperationForm'
@@ -47,7 +47,7 @@ export default function Operations({ state, setState }: Props) {
       state.operations.filter(
         (o) =>
           (storeFilter === 'all' || o.storeId === storeFilter) &&
-          (mpFilter === 'all' || o.marketplace === mpFilter) &&
+          (mpFilter === 'all' || (o.source ?? o.marketplace) === mpFilter) &&
           (monthFilter === 'all' || o.date.startsWith(monthFilter)),
       ),
     [state.operations, storeFilter, mpFilter, monthFilter],
@@ -108,8 +108,8 @@ export default function Operations({ state, setState }: Props) {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">Все маркетплейсы</SelectItem>
-            {MARKETPLACES.map((m) => (
+            <SelectItem value="all">Все источники</SelectItem>
+            {REVENUE_SOURCES.map((m) => (
               <SelectItem key={m.id} value={m.id}>
                 {m.name}
               </SelectItem>
@@ -143,7 +143,7 @@ export default function Operations({ state, setState }: Props) {
               <TableHead className="w-8"></TableHead>
               <TableHead>Дата</TableHead>
               <TableHead>Магазин</TableHead>
-              <TableHead>Маркетплейс</TableHead>
+              <TableHead>Источник</TableHead>
               <TableHead className="text-right">Выручка</TableHead>
               <TableHead className="text-right">Комиссия</TableHead>
               <TableHead className="text-right">Логистика</TableHead>
@@ -166,10 +166,10 @@ export default function Operations({ state, setState }: Props) {
                 <TableCell>
                   <Badge
                     variant="secondary"
-                    style={{ color: mpInfo(o.marketplace).color }}
+                    style={{ color: sourceInfo(o.source ?? o.marketplace).color }}
                     className="font-medium"
                   >
-                    {mpInfo(o.marketplace).name}
+                    {sourceInfo(o.source ?? o.marketplace).name}
                   </Badge>
                 </TableCell>
                 <TableCell className="text-right font-medium">{fmtMoney(o.revenue)}</TableCell>

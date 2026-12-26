@@ -130,17 +130,31 @@ export interface TaxBreakdown {
 
 export const inPeriod = (op: Operation, p: Period) => op.date >= p.from && op.date <= p.to
 
+/**
+ * Суммирует деньги операций.
+ *
+ * В выборку попадают только операции выручки. Это защита от двойного счёта:
+ * после подключения банка в `operations` появляются и выплаты маркетплейсов
+ * на расчётный счёт (`flow: 'marketplace_payout'`), и переводы между своими
+ * счетами. Эти деньги уже посчитаны как выручка по отчёту маркетплейса, и
+ * если бы они суммировались здесь, налоговая база выросла бы вдвое.
+ *
+ * Операции без `flow` — это записи, созданные до появления банков; они
+ * всегда были выручкой, поэтому считаются ею и дальше.
+ */
 export function sumOps(ops: Operation[]) {
-  return ops.reduce(
-    (acc, o) => ({
-      revenue: acc.revenue + o.revenue,
-      commission: acc.commission + o.commission,
-      logistics: acc.logistics + o.logistics,
-      ads: acc.ads + o.ads,
-      otherExpenses: acc.otherExpenses + o.otherExpenses,
-    }),
-    { revenue: 0, commission: 0, logistics: 0, ads: 0, otherExpenses: 0 },
-  )
+  return ops
+    .filter((o) => (o.flow ?? 'revenue') === 'revenue')
+    .reduce(
+      (acc, o) => ({
+        revenue: acc.revenue + o.revenue,
+        commission: acc.commission + o.commission,
+        logistics: acc.logistics + o.logistics,
+        ads: acc.ads + o.ads,
+        otherExpenses: acc.otherExpenses + o.otherExpenses,
+      }),
+      { revenue: 0, commission: 0, logistics: 0, ads: 0, otherExpenses: 0 },
+    )
 }
 
 /**

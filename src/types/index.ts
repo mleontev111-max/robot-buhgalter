@@ -1,4 +1,32 @@
 export type MarketplaceId = 'ozon' | 'wb' | 'yandex' | 'avito'
+
+/** Банк, из которого приходят поступления на расчётный счёт. */
+export type BankId = 'tochka' | 'ozonbank' | 'alfa' | 'other_bank'
+
+/**
+ * Источник выручки. Шире, чем маркетплейс: деньги приходят и с расчётного
+ * счёта (сторонние платежи, эквайринг), и из розничной точки.
+ */
+export type RevenueSourceId = MarketplaceId | BankId | 'retail' | 'other'
+
+/**
+ * Что это за движение денег. Нужно, чтобы одна и та же выручка не
+ * посчиталась дважды: продажа на Ozon уже учтена по отчёту маркетплейса,
+ * поэтому выплата Ozon на расчётный счёт — не новая выручка, а перевод
+ * уже учтённых денег.
+ */
+export type CashFlowKind =
+  /** Выручка: входит в итог. */
+  | 'revenue'
+  /** Выплата маркетплейса на счёт — эти деньги уже посчитаны как выручка. */
+  | 'marketplace_payout'
+  /** Перевод между своими счетами. */
+  | 'transfer'
+  /** Расход (списание). */
+  | 'expense'
+  /** Прочее поступление, не являющееся выручкой (займ, возврат налога, взнос ИП). */
+  | 'other'
+
 export type TaxRegime = 'usn6' | 'usn15' | 'npd' | 'psn' | 'osno'
 export type VatMode = 'auto' | 'exempt' | 'vat5' | 'vat7' | 'vat22'
 export type LegalForm = 'ip' | 'ooo'
@@ -32,7 +60,22 @@ export interface Operation {
   taxRegistrationId?: string
   sourceType?:
     'marketplace_api' | 'bank_statement' | 'cash_register' | 'ofd' | 'excel' | 'csv' | 'manual'
-  marketplace: MarketplaceId
+  /**
+   * Маркетплейс операции. Необязателен: у банковских и розничных
+   * поступлений маркетплейса нет — у них заполнен только `source`.
+   */
+  marketplace?: MarketplaceId
+  /**
+   * Источник выручки. Для операций маркетплейсов совпадает с `marketplace`;
+   * у банковских и розничных операций указывает банк или розницу. Поле
+   * необязательное ради совместимости со старыми локальными данными —
+   * читать его следует как `operation.source ?? operation.marketplace`.
+   */
+  source?: RevenueSourceId
+  /** Вид движения денег. Если не задан, операция считается выручкой. */
+  flow?: CashFlowKind
+  /** Контрагент из банковской выписки — для разбора поступлений. */
+  counterparty?: string
   date: string
   revenue: number
   commission: number
@@ -83,6 +126,29 @@ export interface ApiCredential {
   lastSyncCoverage?: SyncCoverage
 }
 
+/**
+ * Подключение к банку. Отдельно от ApiCredential: у банка не пара
+ * Client-Id/Api-Key, а токен и идентификатор счёта, и, что важнее, цена
+ * ошибки другая — поэтому токен должен быть выпущен ТОЛЬКО на чтение
+ * выписок. Робот никогда не вызывает платёжные методы.
+ */
+export interface BankCredential {
+  id: string
+  name?: string
+  storeId: string
+  organizationId?: string
+  bank: BankId
+  /** Токен только на чтение выписок (Точка: JWT с разрешением ReadStatements). */
+  apiKey: string
+  /** Идентификатор счёта в API банка. У Точки это `<счёт>/<БИК>`. */
+  accountId?: string
+  /** Зашифрованная версия токена — то, что реально уходит в localStorage. */
+  secret?: EncryptedSecret
+  updatedAt: string
+  lastSyncAt?: string
+  lastSyncCoverage?: SyncCoverage
+}
+
 export type TaxPaymentKind = 'usn' | 'patent' | 'insurance_fixed' | 'insurance_1pct' | 'other'
 export interface TaxPayment {
   id: string
@@ -96,12 +162,21 @@ export interface TaxPayment {
 }
 
 export type Section =
-  'dashboard' | 'organizations' | 'operations' | 'taxes' | 'connections' | 'settings'
+  | 'revenue'
+  | 'dashboard'
+  | 'organizations'
+  | 'operations'
+  | 'taxes'
+  | 'connections'
+  | 'banks'
+  | 'settings'
 
 export interface AppState {
   stores: Store[]
   operations: Operation[]
   credentials: ApiCredential[]
+  /** Подключения к банкам (см. BankCredential). */
+  bankCredentials?: BankCredential[]
   /** Соль PBKDF2 для шифрования API-ключей (не секрет, генерируется один раз
    * при первом включении шифрования). См. src/lib/secretCrypto.ts. */
   credentialsSalt?: string

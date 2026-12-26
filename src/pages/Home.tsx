@@ -5,9 +5,11 @@ import {
   Leaf,
   LayoutDashboard,
   Loader2,
+  Landmark,
   Plug,
   ReceiptText,
   Settings,
+  TrendingUp,
 } from 'lucide-react'
 import { useAppState } from '@/lib/storage'
 import type { Section } from '@/types'
@@ -16,25 +18,29 @@ import { cn } from '@/lib/utils'
 // Каждый раздел грузится своим чанком — пользователь почти всегда работает
 // в одном разделе за раз, незачем тянуть код всех шести при первой загрузке
 // (особенно Dashboard с recharts и Operations с диалогом импорта).
+const Revenue = lazy(() => import('@/sections/Revenue'))
 const Dashboard = lazy(() => import('@/sections/Dashboard'))
 const Organizations = lazy(() => import('@/sections/Organizations'))
 const Operations = lazy(() => import('@/sections/Operations'))
 const TaxReport = lazy(() => import('@/sections/TaxReport'))
 const Connections = lazy(() => import('@/sections/Connections'))
+const BankConnections = lazy(() => import('@/sections/BankConnections'))
 const SettingsSection = lazy(() => import('@/sections/Settings'))
 
 const NAV = [
+  { id: 'revenue' as Section, label: 'Выручка', icon: TrendingUp },
   { id: 'dashboard' as Section, label: 'Дашборд', icon: LayoutDashboard },
   { id: 'organizations' as Section, label: 'Мои организации', icon: Building2 },
   { id: 'operations' as Section, label: 'Операции', icon: ReceiptText },
   { id: 'taxes' as Section, label: 'Налоги', icon: Calculator },
   { id: 'connections' as Section, label: 'Подключения API', icon: Plug },
+  { id: 'banks' as Section, label: 'Банк и выписки', icon: Landmark },
   { id: 'settings' as Section, label: 'Настройки', icon: Settings },
 ]
 
 export default function Home() {
   const app = useAppState()
-  const [section, setSection] = useState<Section>('dashboard')
+  const [section, setSection] = useState<Section>('revenue')
 
   return (
     <div className="flex min-h-screen bg-stone-50 text-stone-900">
@@ -45,7 +51,7 @@ export default function Home() {
           </div>
           <div>
             <div className="text-sm font-bold">Робот-бухгалтер</div>
-            <div className="text-xs text-stone-500">налоги маркетплейсов</div>
+            <div className="text-xs text-stone-500">выручка и налоги</div>
           </div>
         </div>
 
@@ -85,6 +91,7 @@ export default function Home() {
             </div>
           }
         >
+          {section === 'revenue' && <Revenue state={app.state} />}
           {section === 'dashboard' && <Dashboard state={app.state} setState={app.setState} />}
           {section === 'organizations' && (
             <Organizations state={app.state} setState={app.setState} />
@@ -92,6 +99,7 @@ export default function Home() {
           {section === 'operations' && <Operations state={app.state} setState={app.setState} />}
           {section === 'taxes' && <TaxReport state={app.state} />}
           {section === 'connections' && <Connections state={app.state} setState={app.setState} />}
+          {section === 'banks' && <BankConnections state={app.state} setState={app.setState} />}
           {section === 'settings' && (
             <SettingsSection
               state={app.state}
