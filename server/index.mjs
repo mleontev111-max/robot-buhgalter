@@ -39,7 +39,15 @@ const validate = (body) => {
 }
 
 const SOURCE_MODE = {
-  ozon: { sourceMode: 'financial', complete: true },
+  ozon: {
+    sourceMode: 'financial',
+    complete: false,
+    warning:
+      'Коннектор переведён на методы начислений Ozon (/v1/finance/accrual/by-day) после ' +
+      'отключения /v3/finance/transaction/list 08.09.2026. Разбор ответа написан по двум ' +
+      'независимым работающим реализациям, живого ответа никто не видел. Сверьте первую ' +
+      'выгрузку с отчётом о реализации в кабинете.',
+  },
   wb: { sourceMode: 'financial', complete: true },
   yandex: {
     sourceMode: 'orders',
