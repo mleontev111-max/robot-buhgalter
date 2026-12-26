@@ -19,6 +19,41 @@ export default function Organizations({ state, setState }: Props) {
   const [unitName, setUnitName] = useState('')
   const [address, setAddress] = useState('')
   const selected = orgs.find((o) => o.id === selectedId) ?? orgs[0]
+  const linkedStores = selected
+    ? state.stores.filter((store) => store.organizationId === selected.id)
+    : []
+  // Один человек не может быть двумя ИП: ИНН у них был бы один. Молча это
+  // пропустить нельзя — фиксированные взносы считаются один раз на ИП, а по
+  // двум организациям начислятся дважды и занизят налог.
+  const duplicateTaxId = Boolean(
+    selected?.taxId && orgs.some((o) => o.id !== selected.id && o.taxId === selected.taxId),
+  )
+
+  function removeOrganization(id: string) {
+    const org = orgs.find((o) => o.id === id)
+    const attached = state.stores.filter((store) => store.organizationId === id)
+    const warning = attached.length
+      ? `\n\nТочки останутся на месте вместе со всеми операциями (${attached
+          .map((store) => store.name || 'Магазин')
+          .join(
+            ', ',
+          )}), но потеряют привязку. Их нужно будет привязать к другой организации в Настройках, иначе налог по ним считаться не будет.`
+      : ''
+    if (!confirm(`Удалить организацию «${org?.name ?? ''}»?${warning}`)) return
+    setState((prev) => ({
+      ...prev,
+      organizations: (prev.organizations ?? []).filter((o) => o.id !== id),
+      taxRegistrations: (prev.taxRegistrations ?? []).filter((r) => r.organizationId !== id),
+      businessUnits: (prev.businessUnits ?? []).filter((u) => u.organizationId !== id),
+      salesChannels: (prev.salesChannels ?? []).filter((c) => c.organizationId !== id),
+      // Операции и точки сознательно НЕ удаляются: это данные владельца, а
+      // организация — лишь их группировка. Снимаем только привязку.
+      stores: prev.stores.map((store) =>
+        store.organizationId === id ? { ...store, organizationId: undefined } : store,
+      ),
+    }))
+    setSelectedId('')
+  }
 
   function addOrganization() {
     if (!name.trim()) return
@@ -212,11 +247,30 @@ export default function Organizations({ state, setState }: Props) {
         {selected ? (
           <div className="space-y-5">
             <div className="rounded-xl border bg-white p-5">
-              <h2 className="text-xl font-semibold">{selected.name}</h2>
-              <div className="mt-1 text-sm text-stone-500">
-                {selected.legalForm === 'ip' ? 'Индивидуальный предприниматель' : 'ООО'}
-                {selected.taxId ? ` · ИНН ${selected.taxId}` : ''}
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-xl font-semibold">{selected.name}</h2>
+                  <div className="mt-1 text-sm text-stone-500">
+                    {selected.legalForm === 'ip' ? 'Индивидуальный предприниматель' : 'ООО'}
+                    {selected.taxId ? ` · ИНН ${selected.taxId}` : ''}
+                  </div>
+                </div>
+                <button
+                  onClick={() => removeOrganization(selected.id)}
+                  className="shrink-0 rounded-lg border border-red-200 px-3 py-1.5 text-sm text-red-600 hover:bg-red-50"
+                >
+                  Удалить
+                </button>
               </div>
+              {duplicateTaxId && (
+                <div className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                  ИНН {selected.taxId} указан ещё у другой организации. ИП — это статус физического
+                  лица, и он один: двумя ИП один человек быть не может. УСН и патент совмещаются
+                  внутри одного ИП, разными точками. Если это дубль, лишнюю организацию нужно
+                  удалить: иначе фиксированные страховые взносы начислятся дважды и налог будет
+                  занижен.
+                </div>
+              )}
             </div>
             <div className="grid gap-5 md:grid-cols-2">
               <div className="rounded-xl border bg-white p-5">
@@ -243,7 +297,40 @@ export default function Organizations({ state, setState }: Props) {
                 </div>
               </div>
               <div className="rounded-xl border bg-white p-5">
-                <h3 className="font-semibold">Точки и каналы продаж</h3>
+                <h3 className="font-semibold">Точки для расчёта налога</h3>
+                <p className="mt-1 text-xs text-stone-500">
+                  Налог считается именно по ним. Привязка задаётся в Настройках.
+                </p>
+                <div className="mt-4 space-y-2">
+                  {linkedStores.length === 0 ? (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                      Ни одна точка не привязана к этой организации, поэтому налог по ней не
+                      считается — расчёт отбирает точки по привязке и ничего не находит. Зайдите в
+                      Настройки и укажите у точки эту организацию в поле «ИП / ООО».
+                    </div>
+                  ) : (
+                    linkedStores.map((st) => (
+                      <div key={st.id} className="rounded-lg bg-stone-50 p-3">
+                        <div className="flex items-center gap-2 font-medium">
+                          <Store className="h-4 w-4" />
+                          {st.name || 'Магазин'}
+                        </div>
+                        <div className="mt-1 text-xs text-stone-500">
+                          {st.regime === 'usn6'
+                            ? 'УСН · доходы 6%'
+                            : st.regime === 'usn15'
+                              ? 'УСН · доходы минус расходы'
+                              : st.regime === 'psn'
+                                ? 'ПСН · патент'
+                                : st.regime.toUpperCase()}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+              <div className="rounded-xl border bg-white p-5">
+                <h3 className="font-semibold">Подразделения и каналы продаж</h3>
                 <div className="mt-4 space-y-3">
                   {units
                     .filter((u) => u.organizationId === selected.id)

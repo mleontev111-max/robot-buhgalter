@@ -156,3 +156,49 @@ describe('пропорциональное распределение взнос
     expect(s.totalInsurance).toBeCloseTo(181_291.68, 2)
   })
 })
+
+describe('привязка точки к организации', () => {
+  it('без привязки точка выпадает из расчёта молча — именно поэтому интерфейс об этом предупреждает', () => {
+    const detached = stores.map((store) => ({ ...store, organizationId: undefined }))
+    const result = calcOrganizationTax('ip-1', detached, operations, '2026-01-01', '2026-12-31')
+    // Ни ошибки, ни предупреждения от расчёта: просто пустой результат. Для
+    // пользователя это выглядит как «ещё не посчиталось», а не как потерянная
+    // привязка, поэтому предупредить обязан интерфейс.
+    expect(result.lines).toHaveLength(0)
+    expect(result.revenue).toBe(0)
+    // Взносы при этом начисляются: фиксированная часть платится независимо от
+    // выручки. То есть расчёт показывает обязательство без единой строки
+    // налога — состояние, которое ничем себя не выдаёт, кроме пустоты.
+    expect(result.fixedInsurance).toBeGreaterThan(0)
+  })
+
+  it('один ИП двумя организациями начисляет фиксированные взносы дважды', () => {
+    const asOneIp = calcOrganizationTax('ip-1', stores, operations, '2026-01-01', '2026-12-31')
+
+    // Та же самая деятельность, но разнесённая по двум «организациям» с одним
+    // ИНН — так выглядит ошибка, если завести себя как двух ИП.
+    const splitStores: Store[] = [
+      { ...stores[0], organizationId: 'ip-usn' },
+      { ...stores[1], organizationId: 'ip-psn' },
+    ]
+    const usnOnly = calcOrganizationTax(
+      'ip-usn',
+      splitStores,
+      operations,
+      '2026-01-01',
+      '2026-12-31',
+    )
+    const psnOnly = calcOrganizationTax(
+      'ip-psn',
+      splitStores,
+      operations,
+      '2026-01-01',
+      '2026-12-31',
+    )
+
+    // Фиксированная часть взносов платится один раз на ИП. Разделение
+    // начисляет её каждой «организации», и суммарный вычет оказывается больше
+    // настоящего — то есть налог занижен.
+    expect(usnOnly.fixedInsurance + psnOnly.fixedInsurance).toBeGreaterThan(asOneIp.fixedInsurance)
+  })
+})

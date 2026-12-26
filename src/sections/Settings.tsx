@@ -23,8 +23,12 @@ interface Props {
   clearAll: () => void
 }
 
+/** Значение Select для «точка ни к какому ИП не привязана». */
+const NO_ORG = '__none__'
+
 export default function SettingsSection({ state, setState, resetToDemo, clearAll }: Props) {
   const fileRef = useRef<HTMLInputElement>(null)
+  const organizations = state.organizations ?? []
 
   const updateStore = (id: string, patch: Partial<Store>) =>
     setState((prev) => ({
@@ -33,23 +37,32 @@ export default function SettingsSection({ state, setState, resetToDemo, clearAll
     }))
 
   const addStore = () =>
-    setState((prev) => ({
-      ...prev,
-      stores: [
-        ...prev.stores,
-        {
-          id: Math.random().toString(36).slice(2, 10),
-          name: 'Новый магазин',
-          legalForm: 'ip',
-          regime: 'usn6',
-          insurancePremiums: 0,
-          hasEmployees: false,
-          usnIncomeRate: 6,
-          usnProfitRate: 15,
-          vatMode: 'auto',
-        },
-      ],
-    }))
+    setState((prev) => {
+      // Если организация ровно одна, привязываем к ней сразу. Магазин без
+      // привязки не попадает в расчёт налога по организации вообще — расчёт
+      // отбирает магазины по organizationId, и несвязанный магазин молча
+      // выпадает. Выбор между несколькими организациями остаётся за человеком.
+      const orgs = prev.organizations ?? []
+      const soleOrganizationId = orgs.length === 1 ? orgs[0].id : undefined
+      return {
+        ...prev,
+        stores: [
+          ...prev.stores,
+          {
+            id: Math.random().toString(36).slice(2, 10),
+            name: 'Новый магазин',
+            organizationId: soleOrganizationId,
+            legalForm: 'ip',
+            regime: 'usn6',
+            insurancePremiums: 0,
+            hasEmployees: false,
+            usnIncomeRate: 6,
+            usnProfitRate: 15,
+            vatMode: 'auto',
+          },
+        ],
+      }
+    })
 
   const removeStore = (id: string) => {
     if (!confirm('Удалить магазин вместе со всеми его операциями?')) return
@@ -157,6 +170,37 @@ export default function SettingsSection({ state, setState, resetToDemo, clearAll
             </div>
           </CardHeader>
           <CardContent className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {organizations.length > 0 && (
+              <div className="space-y-1.5">
+                <Label className="text-xs">ИП / ООО</Label>
+                <Select
+                  value={store.organizationId ?? NO_ORG}
+                  onValueChange={(value) =>
+                    updateStore(store.id, {
+                      organizationId: value === NO_ORG ? undefined : value,
+                    })
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {organizations.map((organization) => (
+                      <SelectItem key={organization.id} value={organization.id}>
+                        {organization.name}
+                      </SelectItem>
+                    ))}
+                    <SelectItem value={NO_ORG}>Не привязана</SelectItem>
+                  </SelectContent>
+                </Select>
+                {!store.organizationId && (
+                  <p className="text-xs text-red-600">
+                    Пока точка не привязана к ИП, налог по ней не считается: расчёт идёт по
+                    организации и несвязанную точку не видит.
+                  </p>
+                )}
+              </div>
+            )}
             <div className="space-y-1.5">
               <Label className="text-xs">Название</Label>
               <Input
