@@ -30,7 +30,9 @@
         "src/",
         ".prettierrc.json",
         ".prettierignore",
-        "docs/workstreams/frontend-stabilization/"
+        "docs/workstreams/frontend-stabilization/",
+        "server/",
+        "docs/deployment/"
       ],
       "known_durable_evidence": [
         "ac64fa5",
@@ -38,11 +40,15 @@
         "c6792b8",
         "9769918",
         "a2ad4b1",
-        "6f2285d"
+        "6f2285d",
+        "903f033",
+        "21f3e22",
+        "7bf1026",
+        "5c0eaca"
       ],
-      "observed_head_at_rollout": "6f2285d",
-      "blocker": "No technical blocker; local tsc/lint/format/vitest (45/45) and npm run resume are green. GitHub CI has never run on this branch because no PR was ever opened. Open question is product-level: this branch invests in the client-only localStorage MVP while PR #3 restores the real PostgreSQL backend, and nobody has decided how the two converge.",
-      "one_next_action": "Get an owner decision on whether this branch merges to main as-is or is re-scoped once the PR #3 backend becomes the real data source; do not open a PR or merge before that decision."
+      "observed_head_at_rollout": "5c0eaca",
+      "blocker": "No technical blocker. Local tsc/lint/format/vitest (77/77), production build and an end-to-end statement import in the built app are green; npm run resume is PASS. GitHub CI has never run on this branch because no PR was ever opened. Two open items: the Точка Банк response mapping is written from documentation and not yet exercised against a live response, and the product-level question of how this client-only MVP converges with the PR #3 PostgreSQL backend is still undecided.",
+      "one_next_action": "Confirm the Точка Банк field mapping against one real response on a machine that can reach the bank (read-only JWT, «Загрузить счета», then one month of statement); it either works or throws with the real response keys. Separately, get an owner decision on whether this branch merges to main as-is — do not open a PR or merge before that."
     }
   }
 }

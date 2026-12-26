@@ -2,7 +2,7 @@
 
 Workstream: frontend_stabilization
 Workstream-State: current
-Date: 2026-10-13
+Date: 2026-12-26
 Branch: `claude/github-connection-q4t7zr`
 Pull Request: none yet (branch is pushed, no PR opened)
 
@@ -114,6 +114,63 @@ GitHub Actions CI has **never** run on this branch: the workflows trigger on
 `pull_request` or `push` to `main`, and no PR was ever opened. All verification
 above is local only.
 
+## Revenue view and bank connectors (2026-12-26, `5c0eaca`)
+
+The owner asked for a narrower, more frequent question than tax: **how much did
+I earn this year, from everywhere** — marketplaces, the retail shop, and
+payments that arrive outside any marketplace.
+
+- **`src/sections/Revenue.tsx`** — new landing section. Headline revenue for the
+  period, comparison with the previous period, a month-by-month stacked chart
+  and a source table. Year / quarter / month, filterable by store.
+- **`src/lib/revenue.ts`** (+ 13 tests) — the aggregation. Periods, by-source and
+  by-month breakdowns, and an explicit `excluded` block so the gap between money
+  on the account and revenue is visible rather than mysterious.
+- **Sources are now wider than marketplaces.** `Operation.source` (optional) and
+  `Operation.marketplace` (now optional) coexist; read it as
+  `op.source ?? op.marketplace`. `storage.ts` backfills `source` and `flow` on
+  load, so existing local data is unchanged.
+- **Double-count guard.** An Ozon sale is revenue when the marketplace report
+  lands; the payout of that sale into the bank is the *same money arriving*.
+  Every operation carries a `flow`, and `sumOps` — the single funnel every tax
+  calculation passes through — now counts only `flow === 'revenue'`. Operations
+  without `flow` predate banks and remain revenue. Without this, connecting a
+  bank would have silently doubled the tax base.
+- **`src/lib/bankStatement.ts`** (+ 16 tests) — parser for the
+  `1CClientBankExchange` file that every Russian bank exports, plus the
+  classifier that decides revenue / marketplace payout / own transfer / other.
+  Marketplace payouts are matched on counterparty name and payment purpose, not
+  on hardcoded INNs, because inventing INNs would fail quietly.
+- **`server/banks.mjs` + `/api/bank/*`** — Точка Банк connector (accounts list,
+  Init Statement, polled Get Statement). Read-only by construction.
+- **`src/sections/BankConnections.tsx`** — token and account entry per bank,
+  file upload for all banks, and an honest per-bank note about what is actually
+  possible.
+- **Chart palette is deliberately not brand colours** (`revenueSources.ts`):
+  Ozon and Озон Банк are the same blue and Альфа and Яндекс Маркет nearly the
+  same red, so the sources would have merged. Validated categorical palette,
+  assigned per source in fixed order so filtering never repaints survivors.
+
+### Bank connectivity as it actually is (checked, not recalled)
+
+| Bank | Reality | What the robot does |
+|---|---|---|
+| Точка | Public API, JWT issued by the owner in the internet bank | Real connector |
+| Альфа-Банк | API exists but opens only by request: contract, certificate, H2H | File statement |
+| Озон Банк | No public statement API found; 1С:ДиректБанк and file export | File statement |
+
+So the file path is the primary importer, not a fallback: it works today for all
+three without waiting on anyone.
+
+### Not yet verified
+
+The Точка response mapping is written from the documented API, **not** exercised
+against a live response — the documentation host was unreachable from the build
+environment and the bank cannot be called without the owner's token. It is
+written to fail loudly: if the response shape differs, it throws with the actual
+response keys rather than producing zeros. First real sync on the owner's
+machine is what confirms it.
+
 ## Current blocker
 
 No technical blocker. The open question is a product/ownership decision, not an
@@ -128,13 +185,16 @@ PR #3 is designed to replace.
 
 ## ONE NEXT ACTION
 
-Decide with the project owner whether this branch merges to `main` as-is
-(improving the MVP frontend while the PR #3 backend lands separately), or
-whether it should be rebased/re-scoped once the PR #3 backend is the real data
-source. Do not open a PR or merge without that decision.
+Confirm the Точка Банк field mapping against one real response: on the machine
+that can reach the bank, start the sync server, enter a read-only JWT and press
+«Загрузить счета», then load one month of statement. Either it works and the
+mapping is confirmed, or it throws with the real response keys and they get
+fixed. Until that happens, the Точка connector is unverified; the file import
+is the path that is known to work.
 
-If the answer is "merge it": open a PR from `claude/github-connection-q4t7zr`
-to `main`, let CI run for the first time, and merge only on green.
+Still open from before, unchanged: whether this branch merges to `main` as-is or
+is re-scoped once the PR #3 backend becomes the real data source. Do not open a
+PR or merge without that decision.
 
 ## Safety / stop condition
 
@@ -146,3 +206,9 @@ to `main`, let CI run for the first time, and merge only on green.
   existing users' stored keys;
 - the passphrase is unrecoverable by design — losing it means the stored
   credentials are unreadable and must be re-entered.
+- bank tokens must be issued **read-only** (Точка: `ReadStatements`,
+  `ReadAccounts`); the robot calls no payment method and must never gain one;
+- do not hardcode counterparty INNs for marketplace detection — matching is by
+  name and payment purpose, and a wrong INN would misclassify money silently;
+- do not remove the `flow` filter in `sumOps`: it is the only thing standing
+  between a connected bank account and a doubled tax base.
