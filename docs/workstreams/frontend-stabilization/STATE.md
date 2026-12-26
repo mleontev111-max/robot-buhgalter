@@ -379,6 +379,116 @@ WebFetch упирается в то же самое. В браузере вла�
 метод, что и синхронизация, иначе она создаёт ложную уверенность. Не
 исправлено.
 
+## Отчёт WB о реализации переехал в «Финансы» (2026-12-26, ветка `claude/wb-statistics-api`)
+
+Владелец выпустил настоящий токен WB (уровень «Только чтение», категория
+«Статистика»), вставил и нажал «Синхронизировать». Ответ:
+
+```
+HTTP 404: {"detail":"Please consult the https://dev.wildberries.ru/openapi/api-information","origin":"ag-statistics","status":404,"statusText":"Not Found","title":"path not found"}
+```
+
+Токен рабочий: `/ping` на `statistics-api.wildberries.ru` проходит. Шлюз
+статистики жив (`origin: ag-statistics`) и отвечает, что метода на нём нет.
+
+### Что установлено
+
+**Подтверждено** (релиз-ноты WB от 15.04.2026 + Go-SDK
+`eslazarev/wildberries-sdk`, сгенерированный OpenAPI-генератором прямо из
+спецификации WB — файлы `model_sales_reports_detailed_req.go`,
+`model_sales_reports_detailed_res.go`, `configuration.go` читаются с
+`raw.githubusercontent.com`, который из окружения доступен):
+
+- новый адрес — `POST https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed`;
+- параметры ушли из query-строки в тело JSON: `dateFrom`, `dateTo` (обязательные),
+  `limit`, `rrdId`, `period`, `fields` (необязательные);
+- поля ответа переименованы в camelCase, денежные приходят **строками**:
+  `rr_dt` → `rrDate`, `supplier_oper_name` → `sellerOperName`,
+  `retail_amount` → `retailAmount`, `ppvz_for_pay` → `forPay`,
+  `ppvz_sales_commission` → `ppvzSalesCommission`,
+  `delivery_rub` → `deliveryService` («Услуги по доставке товара покупателю»),
+  `rebill_logistic_cost` → `rebillLogisticCost`, `storage_fee` → `paidStorage`,
+  `acceptance` → `paidAcceptance`, `penalty` и `deduction` без изменений;
+- пагинация курсором по `rrdId` до ответа `204`;
+- метод требует токена с категорией **«Финансы»**. Токена категории
+  «Статистика» для него не хватает.
+- внимание на ловушку: `deliveryAmount` в новом ответе — это **количество**
+  доставок (`int32`), а не рубли. Рубли логистики лежат в `deliveryService`.
+
+**Предположение** (вторичные источники, живым запросом никто не проверял):
+
+- старый `GET /api/v5/supplier/reportDetailByPeriod` отключён окончательно, а не
+  временно сломан; даты отключения в источниках расходятся (15.07.2026 против
+  июня и сентября 2026);
+- 404 на новом адресе может означать как «метода снова нет», так и «у токена
+  нет категории «Финансы»» — различить их по ответу нельзя, поэтому код
+  сообщает обе причины сразу;
+- у нового метода нет ограничения периода в 30 дней (в спецификации его нет,
+  но и подтверждения, что длинный период принимается, тоже нет) — код шлёт
+  период одним запросом;
+- `GET /api/v1/supplier/sales` в «Статистике» жив и работает токеном категории
+  «Статистика»;
+- резервный `/supplier/sales` не помечен в источниках как отключённый.
+
+### Что сделано в `server/marketplaces.mjs`
+
+Правились только `wbSync`, `wbSyncByReport`, `wbSyncBySales`, `wbTest` и
+добавленные рядом WB-локальные помощники. Общие `apiFetch`, `DayBucket`,
+`toDay`, `SYNCERS`, `TESTERS` и коннекторы Ozon, Яндекса, Авито не тронуты.
+
+- `wbSyncByReport` переведён на новый POST-метод с курсором по `rrdId`,
+  паузой 61 с между страницами (лимит WB — один запрос в минуту) и потолком в
+  6 страниц: при переполнении падает с требованием сократить период, а не
+  теряет хвост выручки молча.
+- Разбор строки вынесен в экспортируемую `wbReportRowsToEntries` и намеренно
+  строг: нет даты, нет `sellerOperName`, нет разбираемого `retailAmount` у
+  продажи, нечисловые деньги, ответ не списком — падение с перечислением
+  РЕАЛЬНЫХ ключей ответа (приём из `server/banks.mjs`).
+- Убрана подмена `retail_amount ?? ppvz_for_pay`. Выручка для УСН 6% — то, что
+  заплатил покупатель (`retailAmount`); `forPay` занижал базу ровно на
+  комиссию WB. Теперь отсутствие `retailAmount` у продажи — ошибка, а не
+  тихая подстановка.
+- Добавлена защита от тихого нуля при переименовании операций: если строки
+  есть, продаж и возвратов нет ни одной, а незнакомые «обоснования для оплаты»
+  встречаются — падение со списком этих обоснований.
+- `wbTest` больше **не** дёргает `/ping`. Он шлёт тот же POST в тот же
+  `finance-api` за один вчерашний день с `limit: 1`. Пустой отчёт — валидный
+  ответ («метод есть, токен принят»). 401/403, 404 и 429 разворачиваются в
+  текст с инструкцией. Ложного зелёного «Подключено» на мёртвом коннекторе
+  больше нет.
+- Автоматической подмены основного отчёта резервом **нет**. При 404 код
+  объясняет обе возможные причины и прямо пишет, что приближённый резерв не
+  включается сам. Резерв `wbSyncBySales` вызывается только при явном
+  `allowSalesFallback: true` и помечает каждую операцию
+  `note: 'API: wb (РЕЗЕРВ /supplier/sales: комиссия приближённая, не отчёт о реализации)'`.
+  Сам `wbSyncBySales` тоже стал строгим: требует `finishedPrice` и `forPay`,
+  подстановки `?? priceWithDisc` больше нет.
+
+Тесты: `server/marketplaces.wb.test.mjs`, 21 проверка — разбор нового формата,
+терпимость к старому snake_case и числам, возвраты, служебные строки, шесть
+сценариев неожиданного формата, и то, что `wbTest` ходит POST-ом в
+`finance-api`, а не в `/ping`. Весь прогон: 100 тестов в 8 файлах,
+`tsc -b --noEmit`, `lint`, `format:check`, `build` зелёные.
+
+### Что осталось открытым
+
+1. **Владельцу нужен новый токен WB с категорией «Финансы»** (уровень «Только
+   чтение»). Нынешний токен категории «Статистика» для отчёта о реализации не
+   подойдёт — это следует из спецификации WB, но живым запросом не проверено.
+   Проверка: вставить новый токен в «Подключения API» → WB → «Проверить».
+   Зелёное теперь что-то значит: оно означает, что отчёт реально отвечает.
+2. Названия полей взяты из сгенерированной по спецификации WB модели, но на
+   живом ответе не сверялись. Если WB вернёт что-то другое, синхронизация
+   упадёт с перечислением реальных ключей — это и есть способ их сверить.
+3. Включение резерва `/supplier/sales` требует продуктового решения: один
+   пробрасывающий `allowSalesFallback` аргумент в `validate()` в
+   `server/index.mjs` плюс переключатель в интерфейсе. Намеренно не сделано:
+   `server/index.mjs` вне согласованной области правок, а молчаливый резерв
+   запрещён.
+4. `yandexTest` по-прежнему дёргает не тот метод, что `yandexSync`
+   (`GET /v2/campaigns/{id}` против `POST /v2/campaigns/{id}/stats/orders`).
+   Та же ложная уверенность, что была у WB. Не исправлено.
+
 ## Current blocker
 
 No technical blocker. The open question is a product/ownership decision, not an
@@ -393,7 +503,13 @@ PR #3 is designed to replace.
 
 ## ONE NEXT ACTION
 
-Владелец выпускает ключи по `docs/API_KEYS.md` и чинит сертификат по п. 5.6
+Владелец выпускает в кабинете WB новый токен с категорией **«Финансы»**
+(уровень «Только чтение»), вставляет его в «Подключения API» → WB и жмёт
+«Проверить». Кнопка теперь дёргает тот же метод, что и синхронизация, поэтому
+её ответ что-то значит: зелёное — отчёт о реализации отвечает; красное —
+в тексте написано, что именно не так. Затем «Синхронизировать» за один месяц.
+
+Затем, прежним пунктом: владелец выпускает ключи по `docs/API_KEYS.md` и чинит сертификат по п. 5.6
 руководства, начиная с диагностики: `openssl s_client` показывает, есть ли в
 сертификате `subjectAltName` с IP. Дальше — приёмка на реальных данных.
 
@@ -425,3 +541,13 @@ PR or merge without that decision.
   name and payment purpose, and a wrong INN would misclassify money silently;
 - do not remove the `flow` filter in `sumOps`: it is the only thing standing
   between a connected bank account and a doubled tax base.
+- do not point `wbTest` back at `https://statistics-api.wildberries.ru/ping`, and
+  do not give any `*Test` a method the matching `*Sync` does not use: a ping
+  answers even on a dead connector, and that green badge is exactly how the WB
+  connector stayed broken unnoticed;
+- do not restore the `retailAmount ?? forPay` style fallback in the WB report
+  parser: `forPay` is net of commission, and on УСН 6% commission does not
+  reduce the tax base, so the substitution understates it by the whole commission;
+- do not let `wbSync` fall back to `/supplier/sales` automatically: its
+  commission is a guess and its data lives 90 days. If the fallback is ever
+  wired to the UI, the per-operation `note` marker must stay.

@@ -157,99 +157,423 @@ async function ozonTest({ clientId, apiKey }) {
 }
 
 /* ========================== WILDBERRIES =========================== */
-/* Основной: GET /api/v5/supplier/reportDetailByPeriod (детальный отчёт).
-   Резервный: GET /api/v1/supplier/sales — если отчёт недоступен по тарифу (429). */
+/* Детализация отчёта о реализации переехала из категории «Статистика»
+   в категорию «Финансы»:
 
-async function wbSync({ apiKey, dateFrom, dateTo }) {
+     было:  GET  https://statistics-api.wildberries.ru/api/v5/supplier/reportDetailByPeriod
+     стало: POST https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed
+
+   Старый путь отвечает `404 path not found` с `origin: ag-statistics`:
+   шлюз статистики жив, но метода на нём больше нет.
+
+   Что изменилось в ответе:
+   - поля переименованы в camelCase (`rr_dt` → `rrDate`,
+     `supplier_oper_name` → `sellerOperName`, `ppvz_for_pay` → `forPay`,
+     `delivery_rub` → `deliveryService`, `storage_fee` → `paidStorage`,
+     `acceptance` → `paidAcceptance`);
+   - денежные поля приходят СТРОКАМИ ("1249.5"), а не числами;
+   - параметры ушли из query-строки в тело JSON-запроса;
+   - конец выгрузки — ответ `204`, а не пустой массив;
+   - нужен токен с категорией «Финансы». Токена категории «Статистика»
+     для этого метода НЕ хватает.
+
+   Разбор намеренно строгий: если WB пришлёт неизвестный формат, функции
+   падают с перечислением реальных ключей ответа. Тихий ноль в налоговом
+   приложении хуже падения — владелец решит, что продаж не было. */
+
+const WB_REPORT_URL = 'https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed'
+const WB_SALES_URL = 'https://statistics-api.wildberries.ru/api/v1/supplier/sales'
+
+/** Отчёт отдаётся не чаще одного запроса в минуту на кабинет. */
+const WB_REPORT_COOLDOWN_MS = 61_000
+/** Размер страницы выгрузки (значение WB по умолчанию). */
+const WB_REPORT_PAGE_LIMIT = 100000
+/** Страхует от бесконечной выгрузки: 6 страниц по 100 000 строк. */
+const WB_REPORT_MAX_PAGES = 6
+
+const wbSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * Деньги в финансовом API WB приходят строками. Возвращает число или null —
+ * null означает «разобрать не удалось», и вызывающий код обязан это заметить,
+ * а не подставить ноль.
+ */
+const wbMoney = (value) => {
+  if (value === null || value === undefined || value === '') return null
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value !== 'string') return null
+  const normalized = value.replace(/[\s\u00a0]/g, '').replace(',', '.')
+  if (!/^[+-]?\d+(\.\d+)?$/.test(normalized)) return null
+  return Number(normalized)
+}
+
+/** Первое из полей, которое реально присутствует в строке (camelCase или старое snake_case). */
+const wbPick = (row, keys) => {
+  for (const key of keys) {
+    const value = row?.[key]
+    if (value !== undefined && value !== null && value !== '') return value
+  }
+  return undefined
+}
+
+const wbRowError = (row, position, what) =>
+  `Строка №${position + 1} отчёта WB о реализации разобрана не полностью: ${what}. ` +
+  `Ключи ответа: ${Object.keys(row ?? {}).join(', ') || '(их нет)'}. ` +
+  'Сообщите об этом — нужно поправить соответствие полей.'
+
+/** Сумма необязательных денежных полей. Непонятное значение — ошибка, а не ноль. */
+const wbSumMoney = (row, groups, position, label) => {
+  let total = 0
+  for (const keys of groups) {
+    const raw = wbPick(row, keys)
+    if (raw === undefined) continue
+    const parsed = wbMoney(raw)
+    if (parsed === null) {
+      throw new Error(wbRowError(row, position, `поле ${keys[0]} (${label}) не похоже на число`))
+    }
+    total += parsed
+  }
+  return total
+}
+
+/** Обоснования для оплаты, которые формируют выручку (продажи) и её уменьшение (возвраты). */
+const WB_SALE_OPERS = new Set(['продажа', 'корректная продажа'])
+const WB_RETURN_OPERS = new Set(['возврат', 'корректный возврат', 'сторно продаж'])
+/** Обоснования без выручки, которые мы узнаём в лицо: их отсутствие продаж — норма. */
+const WB_SERVICE_OPERS = new Set([
+  'логистика',
+  'логистика сторно',
+  'штрафы',
+  'штраф',
+  'хранение',
+  'удержание',
+  'удержания',
+  'платная приёмка',
+  'платная приемка',
+  'корректировка логистики',
+  'оплата брака',
+  'оплата потерянного товара',
+  'компенсация подмен',
+  'компенсация ущерба',
+  'возмещение издержек по перевозке',
+  'сторно возвратов',
+  'авансовая оплата за товар без движения',
+  'частичная компенсация брака',
+  'корректировка эквайринга',
+  'прочие удержания',
+])
+
+/**
+ * Превращает строки отчёта WB в дневные записи для DayBucket.
+ *
+ * Выручка для УСН 6% — то, что заплатил покупатель (`retailAmount`),
+ * а не сумма к перечислению (`forPay`). Комиссия маркетплейса доход
+ * на УСН не уменьшает, поэтому подмены `retailAmount → forPay` здесь нет:
+ * она занижала бы налоговую базу ровно на комиссию.
+ *
+ * @param {unknown} rows строки ответа WB
+ * @param {number} offset номер первой строки в общей выгрузке (для сообщений об ошибке)
+ * @returns {{date: string, revenue: number, commission: number, logistics: number, otherExpenses: number}[]}
+ */
+export function wbReportRowsToEntries(rows, offset = 0) {
+  if (!Array.isArray(rows)) {
+    throw new Error(
+      'WB вернул не список строк отчёта о реализации, а ' +
+        (rows === null
+          ? 'пустой ответ'
+          : `${typeof rows}: ${JSON.stringify(rows)?.slice(0, 300)}`) +
+        '. Формат ответа изменился — синхронизация остановлена, чтобы не показать нулевую выручку.',
+    )
+  }
+
+  const entries = []
+  const unknownOpers = new Set()
+  let revenueRows = 0
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    const position = offset + i
+    if (!row || typeof row !== 'object') {
+      throw new Error(`Строка №${position + 1} отчёта WB не является объектом: ${String(row)}.`)
+    }
+
+    const date = toDay(wbPick(row, ['rrDate', 'rr_dt']))
+    if (!date) {
+      throw new Error(wbRowError(row, position, 'нет даты операции (rrDate)'))
+    }
+
+    const operRaw = wbPick(row, ['sellerOperName', 'supplier_oper_name'])
+    if (operRaw === undefined) {
+      throw new Error(wbRowError(row, position, 'нет обоснования для оплаты (sellerOperName)'))
+    }
+    const oper = String(operRaw).trim().toLowerCase()
+
+    const isSale = WB_SALE_OPERS.has(oper)
+    const isReturn = WB_RETURN_OPERS.has(oper)
+    if (!isSale && !isReturn && !WB_SERVICE_OPERS.has(oper))
+      unknownOpers.add(String(operRaw).trim())
+
+    let revenue = 0
+    if (isSale || isReturn) {
+      revenueRows += 1
+      const retail = wbMoney(wbPick(row, ['retailAmount', 'retail_amount']))
+      if (retail === null) {
+        throw new Error(
+          wbRowError(
+            row,
+            position,
+            `в строке «${String(operRaw).trim()}» нет разбираемой суммы покупателя (retailAmount). ` +
+              'Подставлять вместо неё forPay нельзя: это занизило бы выручку на комиссию WB',
+          ),
+        )
+      }
+      revenue = isReturn ? -retail : retail
+    }
+
+    entries.push({
+      date,
+      revenue,
+      commission: wbSumMoney(
+        row,
+        [['ppvzSalesCommission', 'ppvz_sales_commission']],
+        position,
+        'комиссия',
+      ),
+      logistics: wbSumMoney(
+        row,
+        [
+          ['deliveryService', 'delivery_rub'],
+          ['rebillLogisticCost', 'rebill_logistic_cost'],
+        ],
+        position,
+        'логистика',
+      ),
+      otherExpenses: wbSumMoney(
+        row,
+        [
+          ['paidStorage', 'storage_fee'],
+          ['penalty'],
+          ['deduction'],
+          ['paidAcceptance', 'acceptance'],
+        ],
+        position,
+        'прочие удержания',
+      ),
+    })
+  }
+
+  // Защита от тихого нуля: если WB переименует «Продажу», все строки молча
+  // дали бы нулевую выручку. Период совсем без продаж бывает, но тогда в нём
+  // не должно быть незнакомых обоснований для оплаты.
+  if (rows.length > 0 && revenueRows === 0 && unknownOpers.size > 0) {
+    throw new Error(
+      `В отчёте WB (${rows.length} строк) нет ни одной продажи или возврата, ` +
+        `зато есть незнакомые обоснования для оплаты: ${[...unknownOpers].join(', ')}. ` +
+        'Похоже, WB переименовал операции. Синхронизация остановлена, чтобы не показать нулевую выручку.',
+    )
+  }
+
+  return entries
+}
+
+/** Разворачивает ошибку WB в текст, по которому владелец поймёт, что делать. */
+const wbExplainReportError = (error) => {
+  if (error?.status === 401 || error?.status === 403) {
+    return new Error(
+      'WB не принял токен для отчёта о реализации. Этот отчёт переехал в категорию «Финансы», ' +
+        'и токена категории «Статистика» для него не хватает. В кабинете WB: Настройки → Доступ к API → ' +
+        'создать токен с категорией «Финансы» (уровень «Только чтение») и вставить его сюда. ' +
+        `Ответ WB: ${error.message}`,
+    )
+  }
+  if (error?.status === 404) {
+    return new Error(
+      `WB отвечает «путь не найден» на ${WB_REPORT_URL}. Две причины, обе требуют действия: ` +
+        'либо у токена нет категории «Финансы» (перевыпустите токен в кабинете WB), ' +
+        'либо WB снова перенёс метод и коннектор нужно обновить. ' +
+        'Приблизительный резерв по /supplier/sales намеренно не включается автоматически: ' +
+        'он считает комиссию оценочно и хранит данные только 90 дней. ' +
+        `Ответ WB: ${error.message}`,
+    )
+  }
+  if (error?.status === 429) {
+    return new Error(
+      'WB отдаёт отчёт о реализации не чаще одного запроса в минуту, и лимит сейчас исчерпан. ' +
+        'Повторите синхронизацию через минуту. ' +
+        `Ответ WB: ${error.message}`,
+    )
+  }
+  return error
+}
+
+async function wbSync({ apiKey, dateFrom, dateTo, allowSalesFallback = false }) {
   try {
     return await wbSyncByReport({ apiKey, dateFrom, dateTo })
   } catch (e) {
-    if (e.status !== 429) throw e
-    console.warn('WB reportDetailByPeriod недоступен (429), переключаюсь на /supplier/sales')
+    // Резерв НЕ включается сам: он считает комиссию приближённо, и подменять
+    // им основной отчёт без ведома владельца нельзя. Включается только явно.
+    if (!allowSalesFallback) throw wbExplainReportError(e)
+    console.warn(
+      `WB: отчёт о реализации недоступен (${e?.status ?? '?'}), ` +
+        'по явному запросу переключаюсь на приближённый /supplier/sales',
+    )
     return wbSyncBySales({ apiKey, dateFrom, dateTo })
   }
 }
 
+/**
+ * Основной источник: детализация отчёта о реализации (категория «Финансы»).
+ * Выгрузка идёт курсором по rrdId, пока WB не ответит `204`.
+ */
 async function wbSyncByReport({ apiKey, dateFrom, dateTo }) {
-  const headers = { Authorization: apiKey }
+  const headers = { Authorization: apiKey, 'Content-Type': 'application/json' }
   const bucket = new DayBucket()
-  // WB отдаёт максимум ~30 дней за запрос — идём окнами
-  for (
-    let from = new Date(dateFrom);
-    from <= new Date(dateTo);
-    from = new Date(from.getTime() + 29 * DAY)
-  ) {
-    const to = new Date(Math.min(from.getTime() + 29 * DAY, new Date(dateTo).getTime()))
-    const fmt = (d) => d.toISOString().slice(0, 19)
-    let rrdid = 0
-    for (;;) {
-      const url =
-        `https://statistics-api.wildberries.ru/api/v5/supplier/reportDetailByPeriod` +
-        `?dateFrom=${fmt(from)}&dateTo=${fmt(to)}&rrdid=${rrdid}&limit=100000`
-      // WB жёстко ограничивает частоту — при 429 ждём и повторяем
-      let rows
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          rows = await apiFetch(url, { headers })
-          break
-        } catch (e) {
-          if (e.status === 429 && attempt < 1 && (e.retryAfter ?? 9999) <= 90) {
-            await new Promise((r) => setTimeout(r, (e.retryAfter || 20) * 1000))
-            continue
-          }
-          throw e
-        }
-      }
-      if (!Array.isArray(rows) || rows.length === 0) break
-      for (const r of rows) {
-        const oper = r.supplier_oper_name
-        const isSale = oper === 'Продажа'
-        const isReturn = oper === 'Возврат'
-        bucket.add(r.rr_dt, {
-          revenue: isSale
-            ? (r.retail_amount ?? r.ppvz_for_pay ?? 0)
-            : isReturn
-              ? -(r.retail_amount ?? r.ppvz_for_pay ?? 0)
-              : 0,
-          commission: r.ppvz_sales_commission ?? 0,
-          logistics: (r.delivery_rub ?? 0) + (r.rebill_logistic_cost ?? 0),
-          otherExpenses:
-            (r.storage_fee ?? 0) + (r.penalty ?? 0) + (r.deduction ?? 0) + (r.acceptance ?? 0),
+  let rrdId = 0
+  let parsedRows = 0
+
+  for (let page = 0; page < WB_REPORT_MAX_PAGES; page++) {
+    if (page > 0) await wbSleep(WB_REPORT_COOLDOWN_MS)
+
+    let payload
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        payload = await apiFetch(WB_REPORT_URL, {
+          method: 'POST',
+          headers,
+          body: { dateFrom, dateTo, rrdId, limit: WB_REPORT_PAGE_LIMIT },
+          timeoutMs: 120000,
         })
-        rrdid = r.rrd_id
+        break
+      } catch (e) {
+        // Единственный повтор — по лимиту частоты. Остальное наверх как есть.
+        if (e.status === 429 && attempt < 1) {
+          await wbSleep(Math.max(e.retryAfter || 0, 1) * 1000 || WB_REPORT_COOLDOWN_MS)
+          continue
+        }
+        throw e
       }
-      if (rows.length < 100000) break
-      await new Promise((r) => setTimeout(r, 300)) // бережём лимиты WB
+    }
+
+    // `204` (конец выгрузки) приходит пустым телом — apiFetch отдаёт null.
+    if (payload === null || payload === undefined) break
+    const rows = Array.isArray(payload) ? payload : payload?.data
+    if (Array.isArray(rows) && rows.length === 0) break
+
+    const entries = wbReportRowsToEntries(rows, parsedRows)
+    for (const entry of entries) {
+      bucket.add(entry.date, {
+        revenue: entry.revenue,
+        commission: entry.commission,
+        logistics: entry.logistics,
+        otherExpenses: entry.otherExpenses,
+      })
+    }
+    parsedRows += entries.length
+
+    // Неполная страница — данные кончились, лишнюю минуту ожидания не тратим.
+    if (rows.length < WB_REPORT_PAGE_LIMIT) break
+
+    const lastRow = rows[rows.length - 1]
+    const nextRrdId = Number(wbPick(lastRow, ['rrdId', 'rrd_id']))
+    if (!Number.isFinite(nextRrdId) || nextRrdId <= rrdId) break
+    rrdId = nextRrdId
+
+    if (page === WB_REPORT_MAX_PAGES - 1) {
+      throw new Error(
+        `Отчёт WB за ${dateFrom}…${dateTo} не поместился в ${WB_REPORT_MAX_PAGES} страниц ` +
+          `(${parsedRows} строк). Синхронизируйте период короче — иначе часть выручки потеряется молча.`,
+      )
     }
   }
+
   return bucket.toArray('API: wb')
 }
 
-/** Резерв: продажи/возвраты. Комиссия считается приближённо: finishedPrice − forPay. */
+/**
+ * Резерв: продажи и возвраты из «Статистики». Комиссия здесь ОЦЕНОЧНАЯ
+ * (цена покупателя минус сумма к перечислению), данные хранятся 90 дней.
+ * Для отчётности это хуже основного отчёта, поэтому пометка уходит
+ * в поле note каждой операции — владелец должен это видеть.
+ */
 async function wbSyncBySales({ apiKey, dateFrom, dateTo }) {
   const headers = { Authorization: apiKey }
   const bucket = new DayBucket()
-  const rows = await apiFetch(
-    `https://statistics-api.wildberries.ru/api/v1/supplier/sales?dateFrom=${dateFrom}T00:00:00&flag=0`,
-    { headers, timeoutMs: 120000 },
-  )
-  for (const r of Array.isArray(rows) ? rows : []) {
-    const day = toDay(r.date)
-    if (!day || day < dateFrom || day > dateTo) continue
-    const revenue = r.finishedPrice ?? r.priceWithDisc ?? 0
-    const commission = Math.max(0, revenue - (r.forPay ?? 0))
-    if (String(r.saleID ?? '').startsWith('R')) bucket.add(day, { revenue: -revenue })
-    else bucket.add(day, { revenue, commission })
+  const payload = await apiFetch(`${WB_SALES_URL}?dateFrom=${dateFrom}T00:00:00&flag=0`, {
+    headers,
+    timeoutMs: 120000,
+  })
+  if (!Array.isArray(payload)) {
+    throw new Error(
+      'WB вернул не список продаж, а ' +
+        (payload === null
+          ? 'пустой ответ'
+          : `${typeof payload}: ${JSON.stringify(payload)?.slice(0, 300)}`) +
+        '. Формат ответа изменился — синхронизация остановлена.',
+    )
   }
-  const ops = bucket.toArray('API: wb (упрощённо)')
-  return ops
+
+  for (let i = 0; i < payload.length; i++) {
+    const row = payload[i]
+    if (!row || typeof row !== 'object') {
+      throw new Error(`Продажа №${i + 1} из ответа WB не является объектом: ${String(row)}.`)
+    }
+    const day = toDay(row.date)
+    if (!day) throw new Error(wbRowError(row, i, 'нет даты продажи (date)'))
+    if (day < dateFrom || day > dateTo) continue
+
+    const revenue = wbMoney(row.finishedPrice)
+    if (revenue === null) {
+      throw new Error(wbRowError(row, i, 'нет разбираемой цены покупателя (finishedPrice)'))
+    }
+    const forPay = wbMoney(row.forPay)
+    if (forPay === null) {
+      throw new Error(wbRowError(row, i, 'нет разбираемой суммы к перечислению (forPay)'))
+    }
+
+    if (
+      String(row.saleID ?? '')
+        .toUpperCase()
+        .startsWith('R')
+    ) {
+      bucket.add(day, { revenue: -revenue })
+    } else {
+      bucket.add(day, { revenue, commission: Math.max(0, revenue - forPay) })
+    }
+  }
+
+  return bucket.toArray(
+    'API: wb (РЕЗЕРВ /supplier/sales: комиссия приближённая, не отчёт о реализации)',
+  )
 }
 
+/**
+ * Проверка подключения дёргает ТОТ ЖЕ метод, что и синхронизация.
+ * Пинг здесь был вреден: он отвечает всегда, и владелец видел зелёное
+ * «Подключено» на мёртвом коннекторе.
+ */
 async function wbTest({ apiKey }) {
-  await apiFetch('https://statistics-api.wildberries.ru/ping', {
-    headers: { Authorization: apiKey },
-  })
-  return true
+  const day = new Date(Date.now() - DAY).toISOString().slice(0, 10)
+  try {
+    const payload = await apiFetch(WB_REPORT_URL, {
+      method: 'POST',
+      headers: { Authorization: apiKey, 'Content-Type': 'application/json' },
+      body: { dateFrom: day, dateTo: day, rrdId: 0, limit: 1 },
+      timeoutMs: 60000,
+    })
+    // Пустой отчёт за один день — нормальный ответ: метод доступен, токен принят.
+    if (payload === null || payload === undefined) return true
+    const rows = Array.isArray(payload) ? payload : payload?.data
+    if (!Array.isArray(rows)) {
+      throw new Error(
+        'WB принял запрос, но вернул не отчёт о реализации, а ' +
+          `${typeof payload}: ${JSON.stringify(payload)?.slice(0, 300)}. ` +
+          'Формат ответа изменился — коннектор нужно обновить.',
+      )
+    }
+    return true
+  } catch (e) {
+    throw wbExplainReportError(e)
+  }
 }
 
 /* ========================= ЯНДЕКС МАРКЕТ ========================== */
