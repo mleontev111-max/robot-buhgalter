@@ -19,7 +19,7 @@ import {
   CheckCircle2,
 } from 'lucide-react'
 import type { AppState, TaxPaymentKind } from '@/types'
-import { calcTax, fmtMoney, sumOps, type Period } from '@/lib/tax'
+import { calcTax, filterPeriod, fmtMoney, sumOps, type Period } from '@/lib/tax'
 import {
   buildTaxCalendar,
   calendarSummary,
@@ -78,13 +78,14 @@ export default function Dashboard({
     [anchor, setAnchor] = useState(() => new Date()),
     [storeFilter, setStoreFilter] = useState('all')
   const period = useMemo(() => periodFor(mode, anchor), [mode, anchor])
+  // Дашборд показывает налоговые цифры, поэтому период отбирается по дате
+  // признания дохода (кассовый метод УСН), а не по дате отчёта источника.
   const ops = useMemo(
     () =>
-      state.operations.filter(
-        (o) =>
-          o.date >= period.from &&
-          o.date <= period.to &&
-          (storeFilter === 'all' || o.storeId === storeFilter),
+      filterPeriod(
+        state.operations.filter((o) => storeFilter === 'all' || o.storeId === storeFilter),
+        period,
+        'cash',
       ),
     [state.operations, period, storeFilter],
   )

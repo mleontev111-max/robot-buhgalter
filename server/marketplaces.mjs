@@ -16,15 +16,36 @@ const toDay = (v) => {
   return null
 }
 
-/** Агрегатор по дням */
-class DayBucket {
+/**
+ * Агрегатор по паре дат: дата реализации (отчётная) и дата признания дохода.
+ *
+ * Две даты нужны потому, что это разные вещи и обе обязательны: отчётная дата
+ * идёт в НДС и в сверку с кабинетом, дата признания — в расчёт УСН (кассовый
+ * метод, п. 1 ст. 346.17 НК). Группировать можно только по обеим сразу, иначе
+ * суммы одного дня с разными датами признания слиплись бы в одну строку.
+ *
+ * Если источник не отдал дату признания, она равна отчётной дате, а базис —
+ * 'report'. Тогда операция считается ровно так же, как считалась до появления
+ * этих полей.
+ */
+export class DayBucket {
   constructor() {
-    this.days = new Map()
+    this.rows = new Map()
   }
-  add(date, { revenue = 0, commission = 0, logistics = 0, ads = 0, otherExpenses = 0 }) {
+  add(
+    { date, cashDate, cashDateBasis },
+    { revenue = 0, commission = 0, logistics = 0, ads = 0, otherExpenses = 0 },
+  ) {
     const day = toDay(date)
     if (!day) return
-    const d = this.days.get(day) ?? {
+    const cash = toDay(cashDate)
+    const resolvedCash = cash ?? day
+    const basis = cash ? (cashDateBasis ?? 'report') : 'report'
+    const key = `${day}|${resolvedCash}|${basis}`
+    const d = this.rows.get(key) ?? {
+      date: day,
+      cashDate: resolvedCash,
+      cashDateBasis: basis,
       revenue: 0,
       commission: 0,
       logistics: 0,
@@ -36,13 +57,15 @@ class DayBucket {
     d.logistics += logistics
     d.ads += ads
     d.otherExpenses += otherExpenses
-    this.days.set(day, d)
+    this.rows.set(key, d)
   }
   toArray(notePrefix) {
-    return [...this.days.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([date, d]) => ({
-        date,
+    return [...this.rows.values()]
+      .sort((a, b) => a.date.localeCompare(b.date) || a.cashDate.localeCompare(b.cashDate))
+      .map((d) => ({
+        date: d.date,
+        cashDate: d.cashDate,
+        cashDateBasis: d.cashDateBasis,
         revenue: Math.round(d.revenue * 100) / 100,
         commission: Math.round(Math.abs(d.commission) * 100) / 100,
         logistics: Math.round(Math.abs(d.logistics) * 100) / 100,
@@ -124,12 +147,22 @@ async function ozonSync({ clientId, apiKey, dateFrom, dateTo }) {
       pageCount = result.page_count ?? 1
       for (const op of result.operations ?? []) {
         const services = (op.services ?? []).reduce((a, s) => a + (s.price ?? 0), 0)
-        bucket.add(op.operation_date, {
-          revenue: op.accruals_for_sale ?? 0,
-          commission: op.sale_commission ?? 0,
-          logistics: (op.delivery_charge ?? 0) + (op.return_delivery_charge ?? 0),
-          otherExpenses: services,
-        })
+        // Даты признания дохода у Ozon нет: /v3/finance/transaction/list отдаёт
+        // operation_date (дата начисления) и posting.order_date (дата заказа).
+        // Ни даты оплаты покупателем, ни даты выплаты на счёт в этом методе нет,
+        // а /v1/finance/cash-flow-statement/list даёт только границы периода.
+        // Дата заказа не годится: она предшествует оплате, и при оплате при
+        // получении разрыв между ними — недели. Поэтому признание остаётся по
+        // дате начисления, а сервер сообщает об этом явным предупреждением.
+        bucket.add(
+          { date: op.operation_date },
+          {
+            revenue: op.accruals_for_sale ?? 0,
+            commission: op.sale_commission ?? 0,
+            logistics: (op.delivery_charge ?? 0) + (op.return_delivery_charge ?? 0),
+            otherExpenses: services,
+          },
+        )
       }
       page++
     }
@@ -205,17 +238,27 @@ async function wbSyncByReport({ apiKey, dateFrom, dateTo }) {
         const oper = r.supplier_oper_name
         const isSale = oper === 'Продажа'
         const isReturn = oper === 'Возврат'
-        bucket.add(r.rr_dt, {
-          revenue: isSale
-            ? (r.retail_amount ?? r.ppvz_for_pay ?? 0)
-            : isReturn
-              ? -(r.retail_amount ?? r.ppvz_for_pay ?? 0)
-              : 0,
-          commission: r.ppvz_sales_commission ?? 0,
-          logistics: (r.delivery_rub ?? 0) + (r.rebill_logistic_cost ?? 0),
-          otherExpenses:
-            (r.storage_fee ?? 0) + (r.penalty ?? 0) + (r.deduction ?? 0) + (r.acceptance ?? 0),
-        })
+        // rr_dt — дата строки отчёта о реализации (дата начисления), sale_dt —
+        // дата продажи. Для УСН вторая ближе к моменту, когда у продавца
+        // возникает право распоряжаться деньгами, поэтому признаём по ней.
+        // У возвратов sale_dt указывает на исходную продажу, возможно прошлого
+        // периода. Признавать возврат задним числом нельзя: он уменьшает доходы
+        // того периода, в котором деньги возвращены (п. 1 ст. 346.17 НК).
+        // Поэтому у возвратов дата признания остаётся датой отчёта.
+        bucket.add(
+          { date: r.rr_dt, cashDate: isSale ? r.sale_dt : undefined, cashDateBasis: 'sale' },
+          {
+            revenue: isSale
+              ? (r.retail_amount ?? r.ppvz_for_pay ?? 0)
+              : isReturn
+                ? -(r.retail_amount ?? r.ppvz_for_pay ?? 0)
+                : 0,
+            commission: r.ppvz_sales_commission ?? 0,
+            logistics: (r.delivery_rub ?? 0) + (r.rebill_logistic_cost ?? 0),
+            otherExpenses:
+              (r.storage_fee ?? 0) + (r.penalty ?? 0) + (r.deduction ?? 0) + (r.acceptance ?? 0),
+          },
+        )
         rrdid = r.rrd_id
       }
       if (rows.length < 100000) break
@@ -238,8 +281,11 @@ async function wbSyncBySales({ apiKey, dateFrom, dateTo }) {
     if (!day || day < dateFrom || day > dateTo) continue
     const revenue = r.finishedPrice ?? r.priceWithDisc ?? 0
     const commission = Math.max(0, revenue - (r.forPay ?? 0))
-    if (String(r.saleID ?? '').startsWith('R')) bucket.add(day, { revenue: -revenue })
-    else bucket.add(day, { revenue, commission })
+    // В /supplier/sales дата строки — это уже дата продажи, то есть дата
+    // реализации и дата признания здесь совпадают. Базис проставляем честно,
+    // чтобы в summary было видно, откуда дата; на сумму это не влияет.
+    if (String(r.saleID ?? '').startsWith('R')) bucket.add({ date: day }, { revenue: -revenue })
+    else bucket.add({ date: day, cashDate: day, cashDateBasis: 'sale' }, { revenue, commission })
   }
   const ops = bucket.toArray('API: wb (упрощённо)')
   return ops
@@ -283,7 +329,26 @@ async function yandexSync({ clientId, apiKey, dateFrom, dateTo }) {
           return a + (p?.total ?? (p?.costPerItem ?? 0) * (it.count ?? 1))
         }, 0)
         const commission = (o.commissions ?? []).reduce((a, c) => a + (c.actual ?? 0), 0)
-        bucket.add(o.creationDate, { revenue: o.status === 'CANCELLED' ? 0 : revenue, commission })
+        // В stats/orders каждый заказ несёт payments[] — «Информация о расчетах
+        // по заказу». У элемента есть date («Дата денежного перевода»),
+        // type (PAYMENT | REFUND) и source (BUYER — «оплата или возврат
+        // деньгами»). Для УСН берём самую раннюю дату оплаты: именно тогда
+        // у продавца возникает право распоряжаться деньгами.
+        //
+        // Документация прямо предупреждает, что payments[] возвращается пустым,
+        // если заказ только начали обрабатывать или отменили до передачи в
+        // доставку, а окончательные расчёты приходят после финальной обработки
+        // (например, после DELIVERED). Это нормальная ситуация для свежего
+        // месяца: тогда даты признания нет и остаётся дата создания заказа.
+        const paymentDays = (o.payments ?? [])
+          .filter((p) => p?.type === 'PAYMENT')
+          .map((p) => toDay(p?.date))
+          .filter(Boolean)
+          .sort()
+        bucket.add(
+          { date: o.creationDate, cashDate: paymentDays[0], cashDateBasis: 'payment' },
+          { revenue: o.status === 'CANCELLED' ? 0 : revenue, commission },
+        )
       }
       pageToken = data?.result?.paging?.nextPageToken
       if (!pageToken) break
@@ -341,7 +406,9 @@ async function avitoSync({ clientId, apiKey, dateFrom, dateTo }) {
       const commission =
         Number(o.prices?.commission ?? 0) ||
         (o.items ?? []).reduce((a, it) => a + Number(it.prices?.commission ?? 0), 0)
-      bucket.add(day, { revenue, commission })
+      // Авито отдаёт только дату создания заказа; данных об оплате в
+      // order-management нет, поэтому даты признания дохода тоже нет.
+      bucket.add({ date: day }, { revenue, commission })
     }
     if (!Number.isFinite(offset)) break
     if (orders.length < 20) break

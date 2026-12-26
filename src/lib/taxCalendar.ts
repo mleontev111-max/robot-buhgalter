@@ -1,5 +1,5 @@
 import type { AppState, TaxPayment } from '@/types'
-import { calcTax, fmtMoney } from './tax'
+import { calcTax, filterPeriod, fmtMoney } from './tax'
 
 export type ObligationKind = 'notification' | 'tax' | 'patent' | 'insurance' | 'declaration'
 export type ObligationStatus = 'paid' | 'overdue' | 'soon' | 'upcoming' | 'future'
@@ -61,8 +61,10 @@ export function buildTaxCalendar(
             sum +
             calcTax(
               s,
-              state.operations.filter(
-                (o) => o.storeId === s.id && o.date >= '2026-01-01' && o.date <= end,
+              filterPeriod(
+                state.operations.filter((o) => o.storeId === s.id),
+                { from: '2026-01-01', to: end },
+                'cash',
               ),
             ).taxDue,
           0,

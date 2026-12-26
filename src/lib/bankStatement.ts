@@ -303,6 +303,13 @@ export function statementToOperations(
       sourceType: 'bank_statement',
       counterparty: doc.counterparty,
       date: doc.date,
+      // Для поступления на расчётный счёт дата зачисления и есть дата
+      // получения дохода: деньги буквально пришли (п. 1 ст. 346.17 НК).
+      // Поэтому обе даты совпадают, а базис — 'payout'. Выписка не является
+      // источником даты признания для продаж маркетплейсов: те признаются по
+      // своим отчётам, иначе одна продажа считалась бы дважды.
+      cashDate: doc.date,
+      cashDateBasis: 'payout',
       revenue: Math.round(doc.amount * 100) / 100,
       commission: 0,
       logistics: 0,

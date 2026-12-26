@@ -1,4 +1,4 @@
-import type { Operation, Store, TaxRegime, VatMode } from '@/types'
+import type { CashDateBasis, Operation, Store, TaxRegime, VatMode } from '@/types'
 
 export const REGIME_LABELS: Record<TaxRegime, string> = {
   usn6: 'УСН «Доходы»',
@@ -128,7 +128,69 @@ export interface TaxBreakdown {
   notes: string[]
 }
 
-export const inPeriod = (op: Operation, p: Period) => op.date >= p.from && op.date <= p.to
+/**
+ * По какой дате операция отбирается в период.
+ *
+ * 'cash' — дата признания дохода (кассовый метод УСН, п. 1 ст. 346.17 НК).
+ * 'accrual' — дата реализации: НДС (ст. 167 НК), сверка с отчётом источника,
+ *   покрытие периода данными и замена ранее выгруженных операций при
+ *   повторной синхронизации. В этих случаях отчётная дата — единственно
+ *   верная, и подменять её датой признания нельзя.
+ *
+ * Умолчания у параметра нет сознательно: вызывающий код обязан назвать
+ * базис, иначе выбор даты снова станет молчаливым.
+ */
+export type RecognitionBasis = 'accrual' | 'cash'
+
+/**
+ * Единственное место, где решается, какая дата у операции считается её датой
+ * для целей отбора в период. Операция без `cashDate` даёт `date` — ровно то
+ * же поведение, что было до появления кассового базиса.
+ */
+export const recognitionDate = (op: Operation, basis: RecognitionBasis): string =>
+  basis === 'cash' ? (op.cashDate ?? op.date) : op.date
+
+export const inPeriod = (op: Operation, p: Period, basis: RecognitionBasis) => {
+  const date = recognitionDate(op, basis)
+  return date >= p.from && date <= p.to
+}
+
+/** Отбор операций в период. Единственная воронка дат — как `sumOps` для `flow`. */
+export function filterPeriod<T extends Operation>(
+  ops: T[],
+  period: { from: string; to: string },
+  basis: RecognitionBasis,
+): T[] {
+  return ops.filter((op) => {
+    const date = recognitionDate(op, basis)
+    return date >= period.from && date <= period.to
+  })
+}
+
+/**
+ * Сколько операций в выборке признаются не по дате отчёта, и по каким
+ * базисам. Нужно, чтобы расхождение было видно цифрой в summary, а не
+ * угадывалось по итогу.
+ */
+export function cashBasisBreakdown(ops: Operation[]) {
+  const byBasis = new Map<CashDateBasis, number>()
+  let shifted = 0
+  let marketplaceTotal = 0
+  let marketplaceWithoutCashDate = 0
+  for (const op of ops) {
+    if ((op.flow ?? 'revenue') !== 'revenue') continue
+    const basis = op.cashDateBasis ?? 'report'
+    byBasis.set(basis, (byBasis.get(basis) ?? 0) + 1)
+    if ((op.cashDate ?? op.date) !== op.date) shifted += 1
+    // Для ручного ввода и розницы введённая дата и есть дата получения денег,
+    // поэтому «нет даты оплаты» — проблема только выгрузок маркетплейсов.
+    if (op.sourceType === 'marketplace_api') {
+      marketplaceTotal += 1
+      if (basis === 'report') marketplaceWithoutCashDate += 1
+    }
+  }
+  return { shifted, byBasis, marketplaceTotal, marketplaceWithoutCashDate }
+}
 
 /**
  * Суммирует деньги операций.
@@ -266,6 +328,30 @@ export function calcTax(
     )
   }
   const revenue = Math.max(0, s.revenue)
+
+  if (store.regime === 'usn6' || store.regime === 'usn15') {
+    const cash = cashBasisBreakdown(ops)
+    notes.push(
+      'Дата дохода по УСН определена кассовым методом (п. 1 ст. 346.17 НК): по дате оплаты ' +
+        'покупателем, если источник её отдаёт, иначе по дате продажи, иначе по дате отчёта. ' +
+        'Дата выплаты на расчётный счёт в качестве даты дохода НЕ используется — по разъяснениям ' +
+        'Минфина доход возникает, когда у продавца появляется право распоряжаться деньгами.',
+    )
+    if (cash.shifted > 0) {
+      notes.push(
+        `Кассовый метод сдвинул дату признания у ${cash.shifted} из ${ops.length} операций ` +
+          'относительно даты реализации.',
+      )
+    }
+    if (cash.marketplaceWithoutCashDate > 0) {
+      notes.push(
+        `У ${cash.marketplaceWithoutCashDate} из ${cash.marketplaceTotal} операций маркетплейсов ` +
+          'источник не отдал ни дату оплаты покупателем, ни дату продажи, поэтому доход признан ' +
+          'по дате отчёта. На стыке года и кварталов это может сдвинуть выручку в соседний ' +
+          'период — декабрь и январь стоит сверить вручную по отчёту маркетплейса.',
+      )
+    }
+  }
 
   // Для 1% определяем базу в соответствии с режимом.
   const insuranceBasis =
@@ -442,7 +528,8 @@ export function quarterlyAdvances(store: Store, ops: Operation[], year: number) 
   ]
   let paid = 0
   return quarters.map((q) => {
-    const periodOps = ops.filter((o) => o.date >= q.from && o.date <= q.to)
+    // Авансы по УСН — кассовый метод: отбираем по дате признания дохода.
+    const periodOps = filterPeriod(ops, q, 'cash')
     const calc = calcTax(store, periodOps, year)
     const advance = Math.max(0, calc.taxDue - paid)
     paid += advance

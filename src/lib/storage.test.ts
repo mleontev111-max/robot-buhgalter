@@ -42,6 +42,76 @@ const baseState = (): AppState => ({
   ],
 })
 
+describe('storage: достройка кассовых полей у старых операций', () => {
+  it('операции без cashDate получают дату реализации и базис report', () => {
+    installLocalStorageStub()
+    // Запись в том виде, в каком её сохраняла прежняя версия приложения:
+    // без source, flow, cashDate и cashDateBasis.
+    localStorage.setItem(
+      'robot-buhgalter-v3',
+      JSON.stringify({
+        stores: [
+          {
+            id: 'store-1',
+            name: 'Магазин',
+            regime: 'usn6',
+            insurancePremiums: 0,
+            hasEmployees: false,
+          },
+        ],
+        operations: [
+          {
+            id: 'op-legacy',
+            storeId: 'store-1',
+            marketplace: 'ozon',
+            date: '2026-12-28',
+            revenue: 100000,
+            commission: 0,
+            logistics: 0,
+            ads: 0,
+            otherExpenses: 0,
+          },
+        ],
+        credentials: [],
+      }),
+    )
+    const [operation] = loadState().operations
+    expect(operation.cashDate).toBe('2026-12-28')
+    expect(operation.cashDateBasis).toBe('report')
+    // Прежние достройки на месте — поведение не изменилось.
+    expect(operation.flow).toBe('revenue')
+    expect(operation.source).toBe('ozon')
+  })
+
+  it('не перетирает уже заполненные кассовые поля', () => {
+    installLocalStorageStub()
+    localStorage.setItem(
+      'robot-buhgalter-v3',
+      JSON.stringify({
+        stores: [],
+        operations: [
+          {
+            id: 'op-new',
+            storeId: 'store-1',
+            date: '2027-01-05',
+            cashDate: '2026-12-30',
+            cashDateBasis: 'payment',
+            revenue: 1,
+            commission: 0,
+            logistics: 0,
+            ads: 0,
+            otherExpenses: 0,
+          },
+        ],
+        credentials: [],
+      }),
+    )
+    const [operation] = loadState().operations
+    expect(operation.cashDate).toBe('2026-12-30')
+    expect(operation.cashDateBasis).toBe('payment')
+  })
+})
+
 describe('storage: шифрование credentials на границе персистентности', () => {
   beforeEach(() => {
     installLocalStorageStub()

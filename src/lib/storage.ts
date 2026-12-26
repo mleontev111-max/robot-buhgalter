@@ -110,6 +110,11 @@ function normalizeState(data: AppState): AppState {
         // источник — это и есть маркетплейс, а движение денег — выручка.
         source: operation.source ?? operation.marketplace ?? 'other',
         flow: operation.flow ?? 'revenue',
+        // Старые записи не знали про кассовый метод: у них дата признания
+        // дохода совпадает с датой реализации, а базис — дата отчёта. Так эти
+        // операции и считались раньше, и так же продолжают считаться.
+        cashDate: operation.cashDate ?? operation.date,
+        cashDateBasis: operation.cashDateBasis ?? 'report',
       } satisfies Operation
     }),
     credentials: data.credentials ?? [],

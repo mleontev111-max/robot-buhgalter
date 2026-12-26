@@ -1,5 +1,11 @@
 import type { Operation, Store } from '@/types'
-import { LATEST_KNOWN_TAX_YEAR, calcInsuranceForYear, resolveTaxRules, sumOps } from './tax'
+import {
+  LATEST_KNOWN_TAX_YEAR,
+  calcInsuranceForYear,
+  filterPeriod,
+  resolveTaxRules,
+  sumOps,
+} from './tax'
 
 /** Расчёт налогов на уровне ИП, а не отдельной торговой точки. */
 export type InsuranceAllocation = 'proportional' | 'usn' | 'psn'
@@ -95,7 +101,12 @@ export function calcOrganizationTax(
 ): OrganizationTaxSummary {
   const orgStores = stores.filter((store) => store.organizationId === organizationId)
   const ids = new Set(orgStores.map((store) => store.id))
-  const orgOps = operations.filter((op) => ids.has(op.storeId) && op.date >= from && op.date <= to)
+  // Налог ИП — кассовый метод: период отбирается по дате признания дохода.
+  const orgOps = filterPeriod(
+    operations.filter((op) => ids.has(op.storeId)),
+    { from, to },
+    'cash',
+  )
   const revenue = orgOps.reduce((sum, op) => sum + Math.max(0, op.revenue), 0)
 
   const usnRevenue = orgStores

@@ -224,6 +224,12 @@ describe('превращение выписки в операции', () => {
     })
   })
 
+  it('дата зачисления и есть дата признания дохода: обе даты совпадают, базис payout', () => {
+    const ops = statementToOperations(parsed(), { storeId: 'store-1', bank: 'tochka' })
+    expect(ops.every((o) => o.cashDate === o.date)).toBe(true)
+    expect(ops.every((o) => o.cashDateBasis === 'payout')).toBe(true)
+  })
+
   it('операции выписки не имеют маркетплейса — только источник', () => {
     const ops = statementToOperations(parsed(), { storeId: 'store-1', bank: 'alfa' })
     expect(ops.every((o) => o.marketplace === undefined)).toBe(true)

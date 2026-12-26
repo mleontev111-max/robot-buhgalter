@@ -1,5 +1,6 @@
 import type { CashFlowKind, Operation, RevenueSourceId } from '@/types'
 import { isBankSource, sourceInfo } from '@/lib/revenueSources'
+import { type RecognitionBasis, filterPeriod, recognitionDate } from '@/lib/tax'
 
 export interface RevenuePeriod {
   from: string
@@ -114,14 +115,17 @@ const round2 = (n: number) => Math.round(n * 100) / 100
 export function buildRevenueReport(
   operations: Operation[],
   period: RevenuePeriod,
-  options: { storeIds?: string[] } = {},
+  options: { storeIds?: string[]; basis?: RecognitionBasis } = {},
 ): RevenueReport {
   const storeFilter = options.storeIds ? new Set(options.storeIds) : null
-  const ops = operations.filter(
-    (op) =>
-      op.date >= period.from &&
-      op.date <= period.to &&
-      (!storeFilter || storeFilter.has(op.storeId)),
+  // Выручка показывается по тому же базису, по которому считается налог:
+  // иначе цифра в разделе «Выручка» не сойдётся с налоговой базой, и понять,
+  // какая из них верная, будет нечем.
+  const basis = options.basis ?? 'cash'
+  const ops = filterPeriod(
+    operations.filter((op) => !storeFilter || storeFilter.has(op.storeId)),
+    period,
+    basis,
   )
 
   const revenueOps = ops.filter((op) => flowOf(op) === 'revenue')
@@ -149,7 +153,7 @@ export function buildRevenueReport(
     const acc = sourceAcc.get(id) ?? { revenue: 0, count: 0, dates: [] }
     acc.revenue += op.revenue
     acc.count += 1
-    acc.dates.push(op.date)
+    acc.dates.push(recognitionDate(op, basis))
     sourceAcc.set(id, acc)
   }
   const bySource: SourceRevenue[] = [...sourceAcc.entries()]
@@ -186,7 +190,7 @@ export function buildRevenueReport(
     }
   }
   for (const op of revenueOps) {
-    const ym = op.date.slice(0, 7)
+    const ym = recognitionDate(op, basis).slice(0, 7)
     const entry = monthAcc.get(ym) ?? {
       month: ym,
       label: monthLabel(ym),
@@ -232,6 +236,16 @@ export function buildRevenueReport(
         'выплата маркетплейса. Если выплаты есть, отметьте их — иначе они ' +
         'посчитаются выручкой второй раз.',
     )
+  }
+  if (basis === 'cash') {
+    const shifted = revenueOps.filter((op) => (op.cashDate ?? op.date) !== op.date)
+    if (shifted.length > 0) {
+      warnings.push(
+        `Выручка показана по дате признания дохода (кассовый метод УСН): у ${shifted.length} ` +
+          'операций она отличается от даты отчёта источника. Для сверки с кабинетом ' +
+          'маркетплейса нужна дата реализации, а не эта.',
+      )
+    }
   }
   if (total === 0 && ops.length > 0) {
     warnings.push(

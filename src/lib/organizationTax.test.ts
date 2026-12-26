@@ -98,6 +98,32 @@ describe('совмещение ПСН и УСН на уровне Organization',
   })
 })
 
+describe('кассовый метод на уровне Organization', () => {
+  it('отбирает период по дате признания дохода, а не по дате отчёта', () => {
+    // Продажа декабря 2026, которую маркетплейс показал в январском отчёте.
+    const shifted: Operation[] = [
+      { ...operations[0], date: '2027-01-05', cashDate: '2026-12-30', cashDateBasis: 'payment' },
+    ]
+    const y2026 = calcOrganizationTax('ip-1', stores, shifted, '2026-01-01', '2026-12-31')
+    const y2027 = calcOrganizationTax('ip-1', stores, shifted, '2027-01-01', '2027-12-31')
+    expect(y2026.revenue).toBe(2_000_000)
+    expect(y2027.revenue).toBe(0)
+  })
+
+  it('совмещение ПСН и УСН: сдвиг даты не ломает распределение взносов', () => {
+    const shifted: Operation[] = [
+      { ...operations[0], date: '2027-01-05', cashDate: '2026-12-30', cashDateBasis: 'payment' },
+    ]
+    const result = calcOrganizationTax('ip-1', stores, shifted, '2026-01-01', '2026-12-31')
+    // Фиксированная часть по-прежнему начисляется один раз на ИП.
+    expect(result.fixedInsurance).toBe(57_390)
+    expect(result.insuranceUsed).toBeLessThanOrEqual(result.totalInsurance)
+    // Весь вычет уходит на УСН, и приложение об этом честно предупреждает:
+    // по патентной точке фактической выручки за период нет.
+    expect(result.notes.some((n) => n.includes('Пропорциональное распределение'))).toBe(true)
+  })
+})
+
 describe('пропорциональное распределение взносов при отсутствии выручки по патенту', () => {
   const stores: Store[] = [
     {

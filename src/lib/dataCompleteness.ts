@@ -1,4 +1,5 @@
 import type { AppState, Operation, Store } from '@/types'
+import { filterPeriod } from '@/lib/tax'
 
 export type CompletenessLevel = 'complete' | 'partial' | 'missing'
 
@@ -28,9 +29,11 @@ function coverageForOps(
   from: string,
   to: string,
 ): SourceCoverage {
-  const inRange = ops
-    .filter((op) => op.date >= from && op.date <= to)
-    .sort((a, b) => a.date.localeCompare(b.date))
+  // Здесь базис намеренно 'accrual': вопрос не «когда признан доход», а
+  // «за какие даты источник вообще отдал отчёты». Это отчётная дата.
+  const inRange = filterPeriod(ops, { from, to }, 'accrual').sort((a, b) =>
+    a.date.localeCompare(b.date),
+  )
   if (!inRange.length) {
     return {
       id,
